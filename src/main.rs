@@ -69,6 +69,29 @@ fn manifest_json() -> Value {
 /// a build failure surfaces as a tool error, not a spawn failure.
 type HttpCell = tokio::sync::OnceCell<reqwest::Client>;
 
+fn error_chain(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
+async fn fetch_page(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(reqwest::StatusCode, String), reqwest::Error> {
+    let resp = match http.get(url).send().await {
+        Err(e) if e.is_timeout() || e.is_connect() => http.get(url).send().await?,
+        other => other?,
+    };
+    let status = resp.status();
+    Ok((status, resp.text().await?))
+}
+
 async fn http_client(cell: &HttpCell) -> anyhow::Result<&reqwest::Client> {
     cell.get_or_try_init(|| std::future::ready(ua_client()))
         .await
@@ -689,20 +712,16 @@ async fn call_tool(params: Value, http: &HttpCell) -> Value {
                     .get("max_chars")
                     .and_then(Value::as_u64)
                     .unwrap_or(8000) as usize;
-                match http.get(url).send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        match resp.text().await {
-                            Ok(html) if status.is_success() => {
-                                json!({"content": strip_tags(&html).chars().take(max).collect::<String>()})
-                            }
-                            Ok(_) => {
-                                json!({"content": format!("error: HTTP {status} fetching {url}"), "is_error": true})
-                            }
-                            Err(e) => json!({"content": format!("error: {e}"), "is_error": true}),
-                        }
+                match fetch_page(http, url).await {
+                    Ok((status, html)) if status.is_success() => {
+                        json!({"content": strip_tags(&html).chars().take(max).collect::<String>()})
                     }
-                    Err(e) => json!({"content": format!("error: {e}"), "is_error": true}),
+                    Ok((status, _)) => {
+                        json!({"content": format!("error: HTTP {status} fetching {url}"), "is_error": true})
+                    }
+                    Err(e) => {
+                        json!({"content": format!("error: {}", error_chain(&e)), "is_error": true})
+                    }
                 }
             }
         },
